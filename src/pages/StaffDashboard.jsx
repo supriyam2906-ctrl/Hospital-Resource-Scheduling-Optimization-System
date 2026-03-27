@@ -9,6 +9,8 @@ import {
   Stethoscope, 
   Truck,
   AlertCircle,
+  AlertTriangle,
+  ShieldAlert,
   Search,
   Filter,
   CheckCircle2,
@@ -39,8 +41,7 @@ const StaffDashboard = () => {
     purpose: '',
     patientId: '',
     priority: 'Routine',
-    department: '',
-    unitNumber: 1
+    department: ''
   });
   const [error, setError] = useState(null);
   const [optimization, setOptimization] = useState(null);
@@ -61,12 +62,33 @@ const StaffDashboard = () => {
     endTime: ''
   });
 
-  const fetchData = async () => {
+  const fetchData = async (filterOverride = null) => {
+    const activeFilter = filterOverride || availabilityFilter;
+
+    // Check if availability filter is in the past or invalid
+    if (activeFilter.startDate && activeFilter.startTime) {
+      const filterStart = new Date(`${activeFilter.startDate}T${activeFilter.startTime}`);
+      const now = new Date();
+      // Allow a 5-minute buffer for "past" dates to account for user input time
+      if (filterStart < new Date(now.getTime() - 5 * 60000)) {
+        setError('Availability check cannot be performed for past dates.');
+        return;
+      }
+
+      if (activeFilter.endDate && activeFilter.endTime) {
+        const filterEnd = new Date(`${activeFilter.endDate}T${activeFilter.endTime}`);
+        if (filterEnd <= filterStart) {
+          setError('Availability check failed: End time must be after the start time.');
+          return;
+        }
+      }
+    }
+
     try {
       const headers = { Authorization: `Bearer ${token}` };
       let resourceUrl = '/api/resources';
-      if (availabilityFilter.startDate && availabilityFilter.startTime && availabilityFilter.endDate && availabilityFilter.endTime) {
-        resourceUrl += `?startDate=${availabilityFilter.startDate}&startTime=${availabilityFilter.startTime}&endDate=${availabilityFilter.endDate}&endTime=${availabilityFilter.endTime}`;
+      if (activeFilter.startDate && activeFilter.startTime && activeFilter.endDate && activeFilter.endTime) {
+        resourceUrl += `?startDate=${activeFilter.startDate}&startTime=${activeFilter.startTime}&endDate=${activeFilter.endDate}&endTime=${activeFilter.endTime}`;
       }
 
       const [resResponse, bookingResponse] = await Promise.all([
@@ -115,17 +137,49 @@ const StaffDashboard = () => {
   const filteredResources = useMemo(() => {
     return resources.filter(res => {
       const matchesSearch = (res.name || '').toLowerCase().includes(searchTerm.toLowerCase()) || 
-                     (res.description || '').toLowerCase().includes(searchTerm.toLowerCase());
+                           (res.description || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+                           (res.type || '').toLowerCase().includes(searchTerm.toLowerCase());
       const matchesType = typeFilter === 'All' || res.type === typeFilter;
       const matchesStatus = statusFilter === 'All' || res.status === statusFilter;
       return matchesSearch && matchesType && matchesStatus;
     });
   }, [resources, searchTerm, typeFilter, statusFilter]);
 
+  const [bookingSearchTerm, setBookingSearchTerm] = useState('');
+
+  const filteredBookings = useMemo(() => {
+    return myBookings.filter(booking => {
+      const resourceName = (booking.resource?.name || '').toLowerCase();
+      const purpose = (booking.purpose || '').toLowerCase();
+      const patientId = (booking.patientId || '').toLowerCase();
+      const search = bookingSearchTerm.toLowerCase();
+      return resourceName.includes(search) || purpose.includes(search) || patientId.includes(search);
+    });
+  }, [myBookings, bookingSearchTerm]);
+
   const handleBookingSubmit = async (e) => {
     e.preventDefault();
     setError(null);
     setOptimization(null);
+
+    // Client-side validation
+    const startDateTime = new Date(`${bookingData.startDate}T${bookingData.startTime}`);
+    const endDateTime = new Date(`${bookingData.endDate}T${bookingData.endTime}`);
+    const now = new Date();
+
+    if (startDateTime < now) {
+      setError('Cannot book a slot in the past. Please select a current or future date and time.');
+      return;
+    }
+
+    if (endDateTime <= startDateTime) {
+      if (bookingData.endDate < bookingData.startDate) {
+        setError('Booking failed: End date cannot be earlier than the start date.');
+      } else {
+        setError('Booking failed: End time must be after the start time for the selected period.');
+      }
+      return;
+    }
 
     try {
       const response = await fetch('/api/bookings', {
@@ -144,9 +198,11 @@ const StaffDashboard = () => {
 
       if (response.ok) {
         const isCritical = data.status === 'pending';
-        const msg = isCritical 
-          ? `Request for ${selectedResource?.name || 'resource'} sent successfully! Waiting for Admin approval.`
-          : `Successfully booked ${selectedResource?.name || 'resource'}! The slot is now available for your use.`;
+        const unitInfo = data.unitNumber ? ` (Unit ${data.unitNumber})` : '';
+        let msg = isCritical 
+          ? `Request for ${selectedResource?.name || 'resource'}${unitInfo} sent successfully! Waiting for Admin approval.`
+          : `Successfully booked ${selectedResource?.name || 'resource'}${unitInfo}! The slot is now available for your use.`;
+        
         setSuccessMessage(msg);
         setShowBookingModal(false);
         fetchData();
@@ -200,14 +256,21 @@ const StaffDashboard = () => {
               purpose: '',
               patientId: '',
               priority: 'Routine',
-              department: '',
-              unitNumber: 1
+              department: ''
             });
             setShowBookingModal(true);
           }} className="me-2 shadow-sm">
             <Plus size={14} className="me-1" /> New Request
           </Button>
-          <Button variant="outline-secondary" size="sm" onClick={fetchData} className="me-2">
+          <Button variant="outline-secondary" size="sm" onClick={() => {
+            setError(null);
+            const emptyFilter = {startDate: '', startTime: '', endDate: '', endTime: ''};
+            setAvailabilityFilter(emptyFilter);
+            setSearchTerm('');
+            setTypeFilter('All');
+            setStatusFilter('All');
+            fetchData(emptyFilter);
+          }} className="me-2">
             <Clock size={14} className="me-1" /> Refresh
           </Button>
           <Badge bg="light" text="dark" className="border p-2">
@@ -308,6 +371,7 @@ const StaffDashboard = () => {
                           type="date" 
                           size="sm"
                           value={availabilityFilter.startDate}
+                          min={new Date().toISOString().split('T')[0]}
                           onChange={e => setAvailabilityFilter({...availabilityFilter, startDate: e.target.value})}
                         />
                       </Form.Group>
@@ -330,6 +394,7 @@ const StaffDashboard = () => {
                           type="date" 
                           size="sm"
                           value={availabilityFilter.endDate}
+                          min={availabilityFilter.startDate || new Date().toISOString().split('T')[0]}
                           onChange={e => setAvailabilityFilter({...availabilityFilter, endDate: e.target.value})}
                         />
                       </Form.Group>
@@ -347,12 +412,13 @@ const StaffDashboard = () => {
                     </Col>
                     <Col md={2}>
                       <div className="d-flex gap-2">
-                        <Button variant="primary" size="sm" className="w-100" onClick={fetchData}>
+                        <Button variant="primary" size="sm" className="w-100" onClick={() => fetchData()}>
                           Check
                         </Button>
                         <Button variant="outline-secondary" size="sm" onClick={() => {
-                          setAvailabilityFilter({startDate: '', startTime: '', endDate: '', endTime: ''});
-                          fetchData();
+                          const emptyFilter = {startDate: '', startTime: '', endDate: '', endTime: ''};
+                          setAvailabilityFilter(emptyFilter);
+                          fetchData(emptyFilter);
                         }}>
                           Clear
                         </Button>
@@ -386,23 +452,11 @@ const StaffDashboard = () => {
                           purpose: '',
                           patientId: '',
                           priority: 'Routine',
-                          department: '',
-                          unitNumber: 1
+                          department: ''
                         });
                         setShowBookingModal(true);
                       }}>
                         <Plus size={14} className="me-1" /> New Request
-                      </Button>
-                      <Button variant="outline-primary" size="sm" onClick={async () => {
-                        try {
-                          const response = await fetch('/api/seed', {
-                            method: 'POST',
-                            headers: { Authorization: `Bearer ${token}` }
-                          });
-                          if (response.ok) fetchData();
-                        } catch (err) { console.error(err); }
-                      }}>
-                        Seed Initial Resources
                       </Button>
                     </div>
                   </div>
@@ -421,16 +475,6 @@ const StaffDashboard = () => {
                           </Badge>
                         </div>
                         <h6 className="fw-bold mb-1">{res.name}</h6>
-                        <div className="d-flex gap-2 mb-2">
-                          <Badge bg="light" text="dark" className="border small">
-                            {res.totalQuantity || 1} Units
-                          </Badge>
-                          {res.maintenanceUnits && res.maintenanceUnits.length > 0 && (
-                            <Badge bg="warning-subtle" text="warning" className="border border-warning-subtle small">
-                              {res.maintenanceUnits.length} in Maintenance
-                            </Badge>
-                          )}
-                        </div>
                         <p className="text-muted small mb-3 flex-grow-1">{res.description}</p>
                         
                         <div className="mt-auto pt-3 border-top d-flex justify-content-between align-items-center">
@@ -471,19 +515,32 @@ const StaffDashboard = () => {
 
           <Col lg={4}>
             <Card className="border-0 shadow-sm sticky-top" style={{ top: '100px' }}>
-              <Card.Header className="bg-white fw-bold border-0 pt-3 d-flex justify-content-between align-items-center">
-                <span>My Recent Bookings</span>
-                <Badge bg="primary" pill>{myBookings.length}</Badge>
+              <Card.Header className="bg-white fw-bold border-0 pt-3">
+                <div className="d-flex justify-content-between align-items-center mb-2">
+                  <span>My Recent Bookings</span>
+                  <Badge bg="primary" pill>{myBookings.length}</Badge>
+                </div>
+                <InputGroup size="sm">
+                  <InputGroup.Text className="bg-white border-end-0">
+                    <Search size={12} className="text-muted" />
+                  </InputGroup.Text>
+                  <Form.Control 
+                    placeholder="Search bookings..." 
+                    className="border-start-0"
+                    value={bookingSearchTerm}
+                    onChange={e => setBookingSearchTerm(e.target.value)}
+                  />
+                </InputGroup>
               </Card.Header>
               <Card.Body className="p-0">
                 <ListGroup variant="flush">
-                  {myBookings.length === 0 ? (
+                  {filteredBookings.length === 0 ? (
                     <div className="p-5 text-center text-muted">
                       <Calendar size={32} className="mb-2 opacity-25" />
-                      <p className="small">No bookings found.</p>
+                      <p className="small">No matching bookings found.</p>
                     </div>
                   ) : (
-                    myBookings.slice(0, 10).map(booking => (
+                    filteredBookings.slice(0, 10).map(booking => (
                       <ListGroup.Item key={booking._id} className="py-3 border-0 border-bottom">
                         <div className="d-flex justify-content-between align-items-start mb-2">
                           <h6 className="mb-0 fw-bold small">{booking.resource?.name || 'Deleted'}</h6>
@@ -611,7 +668,9 @@ const StaffDashboard = () => {
         setError(null);
       }} size="lg" centered>
         <Modal.Header closeButton className="border-0">
-          <Modal.Title className="fw-bold">{selectedResource ? `Book ${selectedResource.name}` : 'New Resource Request'}</Modal.Title>
+          <Modal.Title className="fw-bold">
+            {selectedResource ? `Book ${selectedResource.name}` : 'New Resource Request'}
+          </Modal.Title>
         </Modal.Header>
         <Form onSubmit={handleBookingSubmit}>
           <Modal.Body className="pt-0">
@@ -635,6 +694,62 @@ const StaffDashboard = () => {
               </Form.Group>
             )}
             
+            {selectedResource && (
+              <div className="mb-4 d-flex flex-wrap gap-2">
+                <Badge bg={selectedResource.isBusy ? 'danger' : 'success'} className="px-3 py-2 shadow-sm">
+                  <Activity size={14} className="me-1" />
+                  {selectedResource.isBusy ? 'Resource Busy for this slot' : 'Resource Available for this slot'}
+                </Badge>
+                {selectedResource.isCritical && (
+                  <Badge bg="danger" className="px-3 py-2 shadow-sm">
+                    <AlertTriangle size={14} className="me-1" />
+                    Critical Resource
+                  </Badge>
+                )}
+              </div>
+            )}
+            
+            {selectedResource && selectedResource.isCritical && (
+              <Alert variant="danger" className="border-0 shadow-sm mb-4">
+                <div className="d-flex align-items-center">
+                  <ShieldAlert className="me-3 text-danger" size={24} />
+                  <div>
+                    <h6 className="fw-bold mb-1">Critical Resource Request</h6>
+                    <p className="mb-0 small">This is a high-demand resource. All bookings require manual administrator approval.</p>
+                  </div>
+                </div>
+              </Alert>
+            )}
+
+            {bookingData.startDate && bookingData.startTime && new Date(`${bookingData.startDate}T${bookingData.startTime}`) < new Date() && (
+              <Alert variant="warning" className="border-0 shadow-sm mb-4">
+                <div className="d-flex align-items-center">
+                  <AlertCircle className="me-3 text-warning" size={24} />
+                  <div>
+                    <h6 className="fw-bold mb-1">Past Date Selected</h6>
+                    <p className="mb-0 small">You have selected a time in the past. This request will be rejected by the system.</p>
+                  </div>
+                </div>
+              </Alert>
+            )}
+
+            {bookingData.startDate && bookingData.startTime && bookingData.endDate && bookingData.endTime && 
+              new Date(`${bookingData.endDate}T${bookingData.endTime}`) <= new Date(`${bookingData.startDate}T${bookingData.startTime}`) && (
+              <Alert variant="danger" className="border-0 shadow-sm mb-4">
+                <div className="d-flex align-items-center">
+                  <XCircle className="me-3 text-danger" size={24} />
+                  <div>
+                    <h6 className="fw-bold mb-1">Invalid Time Period</h6>
+                    <p className="mb-0 small">
+                      {bookingData.endDate < bookingData.startDate 
+                        ? 'End date cannot be earlier than the start date.' 
+                        : 'End time must be after the start time for the selected period.'}
+                    </p>
+                  </div>
+                </div>
+              </Alert>
+            )}
+
             {optimization && (
               <Alert variant="warning" className="border-0 shadow-sm mb-4">
                 <div className="d-flex align-items-start">
@@ -642,6 +757,94 @@ const StaffDashboard = () => {
                   <div>
                     <h6 className="fw-bold">Schedule Conflict Detected</h6>
                     <p className="mb-3 small">{optimization.message}</p>
+                    {optimization.suggestions && (
+                      <div className="mt-3">
+                        <div className="small fw-bold text-muted mb-2 text-uppercase tracking-wider">Alternative Slots Found:</div>
+                        
+                        <Row className="g-3">
+                          {/* Past Suggestions */}
+                          <Col md={6}>
+                            <div className="small fw-bold text-success mb-2 d-flex align-items-center">
+                              <Clock size={14} className="me-1" /> Past Slots
+                            </div>
+                            {optimization.suggestions.prev && optimization.suggestions.prev.length > 0 ? (
+                              <div className="d-flex flex-column gap-2">
+                                {optimization.suggestions.prev.map((slot, idx) => (
+                                  <div key={`prev-${idx}`} className="bg-white p-2 rounded border shadow-sm">
+                                    <div className="x-small text-muted mb-1">Option {idx + 1} ({slot.startDate}) {slot.unitNumber && `- Unit ${slot.unitNumber}`}</div>
+                                    <div className="small fw-bold mb-2">{slot.startTime} - {slot.endTime}</div>
+                                    <Button 
+                                      variant="outline-success" 
+                                      size="sm" 
+                                      className="w-100 py-1"
+                                      onClick={() => {
+                                        setBookingData({
+                                          ...bookingData,
+                                          startDate: slot.startDate,
+                                          startTime: slot.startTime,
+                                          endDate: slot.endDate,
+                                          endTime: slot.endTime
+                                        });
+                                        setOptimization(null);
+                                      }}
+                                    >
+                                      Select
+                                    </Button>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="text-muted x-small italic p-2 border rounded bg-light">No earlier slots available today.</div>
+                            )}
+                          </Col>
+                          
+                          {/* Future Suggestions */}
+                          <Col md={6}>
+                            <div className="small fw-bold text-primary mb-2 d-flex align-items-center">
+                              <Clock size={14} className="me-1" /> Future Slots
+                            </div>
+                            {optimization.suggestions.next && optimization.suggestions.next.length > 0 ? (
+                              <div className="d-flex flex-column gap-2">
+                                {optimization.suggestions.next.map((slot, idx) => (
+                                  <div key={`next-${idx}`} className="bg-white p-2 rounded border shadow-sm">
+                                    <div className="x-small text-muted mb-1">Option {idx + 1} ({slot.startDate}) {slot.unitNumber && `- Unit ${slot.unitNumber}`}</div>
+                                    <div className="small fw-bold mb-2">{slot.startTime} - {slot.endTime}</div>
+                                    <Button 
+                                      variant="outline-primary" 
+                                      size="sm" 
+                                      className="w-100 py-1"
+                                      onClick={() => {
+                                        setBookingData({
+                                          ...bookingData,
+                                          startDate: slot.startDate,
+                                          startTime: slot.startTime,
+                                          endDate: slot.endDate,
+                                          endTime: slot.endTime
+                                        });
+                                        setOptimization(null);
+                                      }}
+                                    >
+                                      Select
+                                    </Button>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="text-muted x-small italic p-2 border rounded bg-light">No future slots found.</div>
+                            )}
+                          </Col>
+                        </Row>
+                        
+                        <Button 
+                          variant="link" 
+                          size="sm" 
+                          className="mt-3 text-muted text-decoration-none w-100 text-center x-small"
+                          onClick={() => setOptimization(null)}
+                        >
+                          Dismiss Suggestions
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 </div>
               </Alert>
@@ -655,6 +858,7 @@ const StaffDashboard = () => {
                     type="date" 
                     required 
                     value={bookingData.startDate}
+                    min={new Date().toISOString().split('T')[0]}
                     onChange={e => setBookingData({...bookingData, startDate: e.target.value})}
                   />
                 </Form.Group>
@@ -677,6 +881,7 @@ const StaffDashboard = () => {
                     type="date" 
                     required 
                     value={bookingData.endDate}
+                    min={bookingData.startDate || new Date().toISOString().split('T')[0]}
                     onChange={e => setBookingData({...bookingData, endDate: e.target.value})}
                   />
                 </Form.Group>
@@ -728,28 +933,7 @@ const StaffDashboard = () => {
                   />
                 </Form.Group>
               </Col>
-              {selectedResource && selectedResource.totalQuantity > 1 && (
-                <Col md={6}>
-                  <Form.Group>
-                    <Form.Label className="small fw-bold">Select Unit Number</Form.Label>
-                    <Form.Select 
-                      value={bookingData.unitNumber}
-                      onChange={e => setBookingData({...bookingData, unitNumber: parseInt(e.target.value)})}
-                    >
-                      {[...Array(selectedResource.totalQuantity)].map((_, i) => {
-                        const unitNum = i + 1;
-                        const isMaintenance = selectedResource.maintenanceUnits?.includes(unitNum);
-                        return (
-                          <option key={unitNum} value={unitNum} disabled={isMaintenance}>
-                            Unit {unitNum} {isMaintenance ? '(Maintenance)' : ''}
-                          </option>
-                        );
-                      })}
-                    </Form.Select>
-                  </Form.Group>
-                </Col>
-              )}
-              <Col xs={12}>
+              <Col md={12}>
                 <Form.Group>
                   <Form.Label className="small fw-bold">Purpose of Booking</Form.Label>
                   <Form.Control 
@@ -764,38 +948,6 @@ const StaffDashboard = () => {
               </Col>
             </Row>
             
-            {optimization && (
-              <Alert variant="warning" className="mt-3 border-warning shadow-sm">
-                <div className="d-flex align-items-start">
-                  <Timer size={20} className="me-3 mt-1" />
-                  <div>
-                    <div className="fw-bold mb-1">Time Slot Conflict</div>
-                    <p className="small mb-2">{optimization.message}</p>
-                    <div className="p-2 bg-white rounded border mb-3">
-                      <div className="small fw-bold text-primary">Suggested Nearest Slot:</div>
-                      <div className="small">
-                        {optimization.suggestedSlot.startDate} {optimization.suggestedSlot.startTime} to {optimization.suggestedSlot.endDate} {optimization.suggestedSlot.endTime}
-                      </div>
-                    </div>
-                    <Button 
-                      variant="warning" 
-                      size="sm" 
-                      className="fw-bold"
-                      onClick={() => {
-                        setBookingData({
-                          ...bookingData,
-                          ...optimization.suggestedSlot
-                        });
-                        setOptimization(null);
-                      }}
-                    >
-                      Accept Suggested Slot
-                    </Button>
-                  </div>
-                </div>
-              </Alert>
-            )}
-
             {selectedResource?.isCritical && (
               <div className="mt-4 p-3 bg-danger-subtle rounded border border-danger-subtle d-flex align-items-center">
                 <AlertCircle size={20} className="text-danger me-3" />

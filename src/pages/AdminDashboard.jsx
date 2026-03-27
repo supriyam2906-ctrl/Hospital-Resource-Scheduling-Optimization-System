@@ -14,7 +14,6 @@ import {
   MoreVertical,
   Edit,
   Trash2,
-  Database,
   AlertTriangle,
   LayoutDashboard,
   List,
@@ -53,6 +52,8 @@ const AdminDashboard = () => {
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingResource, setEditingResource] = useState(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [approvalSearchTerm, setApprovalSearchTerm] = useState('');
+  const [historySearchTerm, setHistorySearchTerm] = useState('');
   const [modalError, setModalError] = useState(null);
   const [modalSuccess, setModalSuccess] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
@@ -68,7 +69,14 @@ const AdminDashboard = () => {
 
   const [debugInfo, setDebugInfo] = useState(null);
 
-  const fetchData = async () => {
+  const [availabilityFilter, setAvailabilityFilter] = useState({
+    startDate: '',
+    startTime: '',
+    endDate: '',
+    endTime: ''
+  });
+
+  const fetchData = async (filterOverride = null) => {
     if (!token) {
       console.log('No token available, skipping fetch');
       return;
@@ -105,8 +113,14 @@ const AdminDashboard = () => {
         }
       };
 
+      const filter = filterOverride || availabilityFilter;
+      let resourcesUrl = '/api/resources';
+      if (filter.startDate && filter.startTime && filter.endDate && filter.endTime) {
+        resourcesUrl += `?startDate=${filter.startDate}&startTime=${filter.startTime}&endDate=${filter.endDate}&endTime=${filter.endTime}`;
+      }
+
       const [resData, pendingData, historyData, utilData, peakData, typeData, statusData] = await Promise.all([
-        safeFetch('/api/resources'),
+        safeFetch(resourcesUrl),
         safeFetch('/api/bookings/pending'),
         safeFetch('/api/bookings/history'),
         safeFetch('/api/stats/utilization'),
@@ -135,39 +149,63 @@ const AdminDashboard = () => {
   const filteredResources = useMemo(() => {
     return resources.filter(res => 
       (res.name || '').toLowerCase().includes(searchTerm.toLowerCase()) || 
-      (res.type || '').toLowerCase().includes(searchTerm.toLowerCase())
+      (res.type || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (res.description || '').toLowerCase().includes(searchTerm.toLowerCase())
     );
   }, [resources, searchTerm]);
 
-  const handleSeedData = async () => {
-    try {
-      const response = await fetch('/api/seed', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (response.ok) {
-        fetchData();
-      }
-    } catch (err) {
-      console.error('Error seeding data:', err);
-    }
-  };
+  const filteredApprovals = useMemo(() => {
+    return pendingBookings.filter(booking => {
+      const resourceName = (booking.resource?.name || '').toLowerCase();
+      const userName = (booking.user?.name || '').toLowerCase();
+      const patientId = (booking.patientId || '').toLowerCase();
+      const search = approvalSearchTerm.toLowerCase();
+      return resourceName.includes(search) || userName.includes(search) || patientId.includes(search);
+    });
+  }, [pendingBookings, approvalSearchTerm]);
+
+  const filteredHistory = useMemo(() => {
+    return historyBookings.filter(booking => {
+      const resourceName = (booking.resource?.name || '').toLowerCase();
+      const userName = (booking.user?.name || '').toLowerCase();
+      const patientId = (booking.patientId || '').toLowerCase();
+      const search = historySearchTerm.toLowerCase();
+      return resourceName.includes(search) || userName.includes(search) || patientId.includes(search);
+    });
+  }, [historyBookings, historySearchTerm]);
 
   const handleAddResource = async (e) => {
     e.preventDefault();
     setModalError(null);
     setModalSuccess(null);
     setIsSaving(true);
+    // Process maintenanceUnits if it's a string
+    const maintenanceUnitsArray = typeof newResource.maintenanceUnits === 'string' 
+      ? newResource.maintenanceUnits.split(',').map(u => parseInt(u.trim())).filter(u => !isNaN(u))
+      : newResource.maintenanceUnits;
+
+    // Validation: Maintenance units cannot exceed total quantity
+    if (maintenanceUnitsArray.length > newResource.totalQuantity) {
+      setModalError(`Validation Error: Number of units in maintenance (${maintenanceUnitsArray.length}) cannot exceed total units (${newResource.totalQuantity}).`);
+      setIsSaving(false);
+      return;
+    }
+
+    // Validation: Maintenance unit IDs must be within range [1, totalQuantity]
+    const invalidUnits = maintenanceUnitsArray.filter(u => u < 1 || u > newResource.totalQuantity);
+    if (invalidUnits.length > 0) {
+      setModalError(`Validation Error: Unit ID(s) ${invalidUnits.join(', ')} are invalid. Unit IDs must be between 1 and ${newResource.totalQuantity}.`);
+      setIsSaving(false);
+      return;
+    }
+
     try {
       const url = editingResource ? `/api/resources/${editingResource._id}` : '/api/resources';
       const method = editingResource ? 'PUT' : 'POST';
       
-      // Process maintenanceUnits if it's a string
       const processedResource = {
         ...newResource,
-        maintenanceUnits: typeof newResource.maintenanceUnits === 'string' 
-          ? newResource.maintenanceUnits.split(',').map(u => parseInt(u.trim())).filter(u => !isNaN(u))
-          : newResource.maintenanceUnits
+        maintenanceUnits: maintenanceUnitsArray
       };
       
       const response = await fetch(url, {
@@ -383,11 +421,14 @@ const AdminDashboard = () => {
           <p className="text-muted mb-0">Centralized Resource Optimization & Scheduling Control</p>
         </div>
         <div className="d-flex gap-2">
-          <Button variant="outline-secondary" onClick={fetchData} className="d-flex align-items-center shadow-sm">
+          <Button variant="outline-secondary" onClick={() => {
+            setFetchError(null);
+            const emptyFilter = {startDate: '', startTime: '', endDate: '', endTime: ''};
+            setAvailabilityFilter(emptyFilter);
+            setSearchTerm('');
+            fetchData(emptyFilter);
+          }} className="d-flex align-items-center shadow-sm">
             <Clock size={18} className="me-2" /> Refresh
-          </Button>
-          <Button variant="outline-primary" onClick={handleSeedData} className="d-flex align-items-center shadow-sm">
-            <Database size={18} className="me-2" /> Seed Demo Data
           </Button>
           <Button variant="primary" className="d-flex align-items-center shadow-sm" onClick={() => {
             setEditingResource(null);
@@ -397,6 +438,72 @@ const AdminDashboard = () => {
             <Plus size={18} className="me-2" /> Add Resource
           </Button>
         </div>
+      </div>
+
+      <div className="mb-4 p-3 bg-white rounded shadow-sm border-0">
+        <h6 className="fw-bold small text-uppercase text-muted mb-3 d-flex align-items-center">
+          <Clock size={14} className="me-2" /> Check Availability for Time Slot
+        </h6>
+        <Row className="g-3 align-items-end">
+          <Col md={3}>
+            <Form.Group>
+              <Form.Label className="x-small fw-bold">Start Date</Form.Label>
+              <Form.Control 
+                type="date" 
+                size="sm"
+                value={availabilityFilter.startDate}
+                onChange={e => setAvailabilityFilter({...availabilityFilter, startDate: e.target.value})}
+              />
+            </Form.Group>
+          </Col>
+          <Col md={2}>
+            <Form.Group>
+              <Form.Label className="x-small fw-bold">Start Time</Form.Label>
+              <Form.Control 
+                type="time" 
+                size="sm"
+                value={availabilityFilter.startTime}
+                onChange={e => setAvailabilityFilter({...availabilityFilter, startTime: e.target.value})}
+              />
+            </Form.Group>
+          </Col>
+          <Col md={3}>
+            <Form.Group>
+              <Form.Label className="x-small fw-bold">End Date</Form.Label>
+              <Form.Control 
+                type="date" 
+                size="sm"
+                value={availabilityFilter.endDate}
+                onChange={e => setAvailabilityFilter({...availabilityFilter, endDate: e.target.value})}
+              />
+            </Form.Group>
+          </Col>
+          <Col md={2}>
+            <Form.Group>
+              <Form.Label className="x-small fw-bold">End Time</Form.Label>
+              <Form.Control 
+                type="time" 
+                size="sm"
+                value={availabilityFilter.endTime}
+                onChange={e => setAvailabilityFilter({...availabilityFilter, endTime: e.target.value})}
+              />
+            </Form.Group>
+          </Col>
+          <Col md={2}>
+            <div className="d-flex gap-2">
+              <Button variant="primary" size="sm" className="w-100" onClick={() => fetchData()}>
+                Check
+              </Button>
+              <Button variant="outline-secondary" size="sm" onClick={() => {
+                const emptyFilter = {startDate: '', startTime: '', endDate: '', endTime: ''};
+                setAvailabilityFilter(emptyFilter);
+                fetchData(emptyFilter);
+              }}>
+                Clear
+              </Button>
+            </div>
+          </Col>
+        </Row>
       </div>
 
       <Row className="g-4 mb-4">
@@ -609,6 +716,17 @@ const AdminDashboard = () => {
 
         <Tab eventKey="approvals" title={<span className="d-flex align-items-center"><CheckSquare size={18} className="me-2" /> Approvals <Badge bg="warning" text="dark" className="ms-2">{pendingBookings.length}</Badge></span>}>
           <Card className="border-0 shadow-sm">
+            <Card.Header className="bg-white border-0 pt-3">
+              <div className="input-group input-group-sm" style={{ maxWidth: '300px' }}>
+                <span className="input-group-text bg-white border-end-0"><Search size={14} /></span>
+                <Form.Control 
+                  placeholder="Search approvals..." 
+                  className="border-start-0"
+                  value={approvalSearchTerm}
+                  onChange={e => setApprovalSearchTerm(e.target.value)}
+                />
+              </div>
+            </Card.Header>
             <Card.Body className="p-0">
               <Table responsive hover className="mb-0 align-middle">
                 <thead className="bg-light">
@@ -623,10 +741,10 @@ const AdminDashboard = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {pendingBookings.length === 0 ? (
-                    <tr><td colSpan={6} className="text-center py-5 text-muted">No pending requests at the moment.</td></tr>
+                  {filteredApprovals.length === 0 ? (
+                    <tr><td colSpan={7} className="text-center py-5 text-muted">No matching requests found.</td></tr>
                   ) : (
-                    pendingBookings.map(booking => (
+                    filteredApprovals.map(booking => (
                       <tr key={booking._id}>
                         <td className="ps-4">
                           <div className="d-flex align-items-center">
@@ -651,6 +769,12 @@ const AdminDashboard = () => {
                           <Badge bg={booking.priority === 'Emergency' ? 'danger' : booking.priority === 'Urgent' ? 'warning' : 'info'} className="x-small">
                             {booking.priority}
                           </Badge>
+                          {booking.hasConflict && (
+                            <div className="text-danger x-small mt-1 fw-bold">
+                              <AlertTriangle size={10} className="me-1" />
+                              CONFLICT DETECTED
+                            </div>
+                          )}
                         </td>
                         <td>
                           <div className="small fw-bold text-primary">
@@ -735,7 +859,7 @@ const AdminDashboard = () => {
                         </td>
                         <td><Badge bg="light" text="dark" className="border">{res.type}</Badge></td>
                         <td>
-                          <div className="small fw-bold">{res.totalQuantity || 1} Units</div>
+                          {/* Unit count removed as requested */}
                         </td>
                         <td>
                           {res.isCritical ? (
@@ -790,6 +914,17 @@ const AdminDashboard = () => {
         </Tab>
         <Tab eventKey="history" title={<span className="d-flex align-items-center"><Clock size={18} className="me-2" /> History</span>}>
           <Card className="border-0 shadow-sm">
+            <Card.Header className="bg-white border-0 pt-3">
+              <div className="input-group input-group-sm" style={{ maxWidth: '300px' }}>
+                <span className="input-group-text bg-white border-end-0"><Search size={14} /></span>
+                <Form.Control 
+                  placeholder="Search history..." 
+                  className="border-start-0"
+                  value={historySearchTerm}
+                  onChange={e => setHistorySearchTerm(e.target.value)}
+                />
+              </div>
+            </Card.Header>
             <Card.Body className="p-0">
               <Table responsive hover className="mb-0 align-middle">
                 <thead className="bg-light">
@@ -804,10 +939,10 @@ const AdminDashboard = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {historyBookings.length === 0 ? (
-                    <tr><td colSpan={6} className="text-center py-5 text-muted">No historical records found.</td></tr>
+                  {filteredHistory.length === 0 ? (
+                    <tr><td colSpan={7} className="text-center py-5 text-muted">No matching historical records found.</td></tr>
                   ) : (
-                    historyBookings.map(booking => (
+                    filteredHistory.map(booking => (
                       <tr key={booking._id}>
                         <td className="ps-4">
                           <div className="fw-bold">{booking.resource?.name || 'Deleted Resource'}</div>
@@ -825,17 +960,16 @@ const AdminDashboard = () => {
                           <Badge bg={booking.priority === 'Emergency' ? 'danger' : booking.priority === 'Urgent' ? 'warning' : 'info'} className="x-small">
                             {booking.priority}
                           </Badge>
+                          {booking.hasConflict && (
+                            <div className="text-danger x-small mt-1 fw-bold">
+                              <AlertTriangle size={10} className="me-1" />
+                              CONFLICT DETECTED
+                            </div>
+                          )}
                         </td>
                         <td>
                           <div className="small">
                             {booking.startDate} {booking.startTime}
-                            // ADDED TO THE TABLE ROW:
-{booking.hasConflict && (
-  <div className="text-danger x-small mt-1 fw-bold">
-    <AlertTriangle size={10} className="me-1" />
-    CONFLICT DETECTED
-  </div>
-)}
                           </div>
                         </td>
                         <td>
@@ -877,81 +1011,76 @@ const AdminDashboard = () => {
               <Form.Control 
                 type="text" 
                 required 
-                placeholder="Enter a unique name for this resource"
+                placeholder="Enter resource name"
                 value={newResource.name}
                 onChange={e => setNewResource({...newResource, name: e.target.value})}
               />
             </Form.Group>
-            <Row>
-              <Col md={6}>
-                <Form.Group className="mb-3">
-                  <Form.Label className="small fw-bold">Resource Category</Form.Label>
-                  <Form.Select 
-                    value={newResource.type}
-                    onChange={e => setNewResource({...newResource, type: e.target.value})}
-                  >
-                    <option value="OT">Operation Theatre</option>
-                    <option value="ICU">ICU Bed</option>
-                    <option value="Diagnostic">Diagnostic Machine</option>
-                    <option value="Ambulance">Ambulance</option>
-                    <option value="Ward">Ward</option>
-                    <option value="General">General Resource</option>
-                  </Form.Select>
-                </Form.Group>
-              </Col>
-              <Col md={6}>
-                <Form.Group className="mb-3">
-                  <Form.Label className="small fw-bold">Operational Status</Form.Label>
-                  <Form.Select 
-                    value={newResource.status}
-                    onChange={e => setNewResource({...newResource, status: e.target.value})}
-                  >
-                    <option value="available">Available</option>
-                    <option value="maintenance">Maintenance</option>
-                    <option value="blocked">Blocked</option>
-                  </Form.Select>
-                </Form.Group>
-              </Col>
-            </Row>
-            <Row>
-              <Col md={6}>
-                <Form.Group className="mb-3">
-                  <Form.Label className="small fw-bold">Total Units (Quantity)</Form.Label>
-                  <Form.Control 
-                    type="number" 
-                    min="1"
-                    required 
-                    value={newResource.totalQuantity}
-                    onChange={e => setNewResource({...newResource, totalQuantity: parseInt(e.target.value)})}
-                  />
-                </Form.Group>
-              </Col>
-              <Col md={6}>
-                <Form.Group className="mb-3">
-                  <Form.Label className="small fw-bold">Units in Maintenance (IDs)</Form.Label>
-                  <Form.Control 
-                    type="text" 
-                    placeholder="e.g. 1, 3, 5"
-                    value={Array.isArray(newResource.maintenanceUnits) ? newResource.maintenanceUnits.join(', ') : newResource.maintenanceUnits}
-                    onChange={e => setNewResource({...newResource, maintenanceUnits: e.target.value})}
-                  />
-                  <Form.Text className="x-small text-muted">Comma-separated unit numbers</Form.Text>
-                </Form.Group>
-              </Col>
-            </Row>
+
             <Form.Group className="mb-3">
+              <Form.Label className="small fw-bold">Resource Category</Form.Label>
+              <Form.Select 
+                value={newResource.type}
+                onChange={e => setNewResource({...newResource, type: e.target.value})}
+              >
+                <option value="OT">Operation Theatre</option>
+                <option value="ICU">ICU Bed</option>
+                <option value="Diagnostic">Diagnostic Machine</option>
+                <option value="Ambulance">Ambulance</option>
+                <option value="Ward">Ward</option>
+                <option value="General">General Resource</option>
+              </Form.Select>
+            </Form.Group>
+
+            <Form.Group className="mb-3">
+              <Form.Label className="small fw-bold">Operational Status</Form.Label>
+              <Form.Select 
+                value={newResource.status}
+                onChange={e => setNewResource({...newResource, status: e.target.value})}
+              >
+                <option value="available">Available</option>
+                <option value="maintenance">Maintenance</option>
+                <option value="blocked">Blocked</option>
+              </Form.Select>
+            </Form.Group>
+
+            <Form.Group className="mb-3">
+              <Form.Label className="small fw-bold">Total Units (Quantity)</Form.Label>
+              <Form.Control 
+                type="number" 
+                min="1"
+                required 
+                value={newResource.totalQuantity}
+                onChange={e => setNewResource({...newResource, totalQuantity: parseInt(e.target.value)})}
+              />
+            </Form.Group>
+
+            <Form.Group className="mb-3">
+              <Form.Label className="small fw-bold">Units in Maintenance (IDs)</Form.Label>
+              <Form.Control 
+                type="text" 
+                placeholder="Comma-separated unit numbers"
+                value={Array.isArray(newResource.maintenanceUnits) ? newResource.maintenanceUnits.join(', ') : newResource.maintenanceUnits}
+                onChange={e => setNewResource({...newResource, maintenanceUnits: e.target.value})}
+              />
+              <Form.Text className="x-small text-muted">Comma-separated unit numbers (e.g. 1, 3, 5)</Form.Text>
+            </Form.Group>
+
+            <Form.Group className="mb-4">
               <div className="p-3 bg-light rounded border">
                 <Form.Check 
                   type="switch" 
                   id="critical-switch"
-                  label={<span className="fw-bold text-danger">Critical Resource</span>}
-                  description="Requires mandatory admin approval for all booking requests"
+                  label={<span className="fw-bold">Critical Resource</span>}
                   checked={newResource.isCritical}
                   onChange={e => setNewResource({...newResource, isCritical: e.target.checked})}
                 />
-                <small className="text-muted d-block mt-1 ps-4">Critical resources like OTs and ICUs require manual approval by an administrator.</small>
+                <small className="text-muted d-block mt-2 ps-4">
+                  Critical resources like OTs and ICUs require manual approval by an administrator.
+                </small>
               </div>
             </Form.Group>
+
             <Form.Group className="mb-0">
               <Form.Label className="small fw-bold">Resource Description</Form.Label>
               <Form.Control 

@@ -15,6 +15,8 @@ const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/hospit
 const JWT_SECRET = process.env.JWT_SECRET || 'supersecretkey';
 
 // --- Middleware ---
+
+// Global Request Logger - Log EVERYTHING to see what's happening
 app.use((req, res, next) => {
   console.log(`[${new Date().toISOString()}] ${req.method} ${req.url} (Accept: ${req.headers.accept})`);
   next();
@@ -23,7 +25,6 @@ app.use((req, res, next) => {
 app.use(cors());
 app.use(express.json());
 
-// --- Auth Helpers ---
 const authenticate = (req, res, next) => {
   const token = req.headers.authorization?.split(' ')[1];
   if (!token) return res.status(401).json({ message: 'Unauthorized' });
@@ -41,7 +42,6 @@ const isAdmin = (req, res, next) => {
   next();
 };
 
-// --- Mongoose Schemas ---
 const userSchema = new mongoose.Schema({
   name: { type: String, required: true },
   email: { type: String, required: true, unique: true },
@@ -73,6 +73,7 @@ const bookingSchema = new mongoose.Schema({
   department: String,
   unitNumber: { type: Number, default: 1 },
   approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  hasConflict: { type: Boolean, default: false },
   createdAt: { type: Date, default: Date.now },
 });
 
@@ -87,11 +88,13 @@ function parseBookingDate(dateStr, timeStr) {
   return isNaN(dt.getTime()) ? null : dt;
 }
 
-// --- API Router ---
+// --- API Routes ---
 const apiRouter = express.Router();
+
+// Mount API Router at top level
 app.use('/api', apiRouter);
 
-// API 404 handler
+// API 404 handler - MUST be before Vite
 app.all('/api/*', (req, res) => {
   console.log(`API 404 Catch-all: ${req.method} ${req.url}`);
   res.status(404).json({ 
@@ -103,18 +106,49 @@ app.all('/api/*', (req, res) => {
   });
 });
 
-// Root ping
+// Root level ping for absolute sanity check
 app.get('/ping', (req, res) => {
   console.log('Root ping hit');
   res.json({ pong: true, location: 'root' });
 });
 
+// Test route at the root level to see if Express is even working
 app.get('/test-express', (req, res) => {
   console.log('Test express route hit');
   res.json({ ok: true, message: 'Express is working' });
 });
 
-// --- Auth ---
+apiRouter.get('/ping', (req, res) => {
+  console.log('API ping hit');
+  res.json({ pong: true, location: 'api' });
+});
+
+// Health Check
+apiRouter.get('/health', (req, res) => {
+  console.log('Health check hit');
+  res.json({ 
+    status: 'ok', 
+    timestamp: new Date(), 
+    env: process.env.NODE_ENV,
+    mongo: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected'
+  });
+});
+
+// Debug Routes
+apiRouter.get('/debug/routes', (req, res) => {
+  const routes = [];
+  apiRouter.stack.forEach((middleware) => {
+    if (middleware.route) {
+      routes.push(`${Object.keys(middleware.route.methods).join(',').toUpperCase()} ${middleware.route.path}`);
+    }
+  });
+  res.json(routes);
+});
+
+// Seed Route Removed per user request
+// apiRouter.post('/seed', authenticate, isAdmin, async (req, res) => { ... });
+
+// Auth
 apiRouter.post('/auth/register', async (req, res) => {
   try {
     const { name, email, password, role } = req.body;
@@ -141,7 +175,7 @@ apiRouter.post('/auth/login', async (req, res) => {
   }
 });
 
-// --- Resources ---
+// Resources
 apiRouter.get('/resources', authenticate, async (req, res) => {
   try {
     const { startDate, startTime, endDate, endTime } = req.query;
@@ -152,36 +186,66 @@ apiRouter.get('/resources', authenticate, async (req, res) => {
       const end = parseBookingDate(endDate, endTime);
       if (!start || !end) return res.status(400).json({ message: 'Invalid start or end date/time' });
 
-      const busyBookings = await Booking.find({ status: 'approved' });
+      // Get all active bookings
+      const activeBookings = await Booking.find({
+        status: { $in: ['approved', 'pending'] },
+      });
 
-      const busyResourceIds = busyBookings
-        .filter(b => b.resource && b.startDate && b.startTime && b.endDate && b.endTime)
-        .filter(b => {
-          const bStart = parseBookingDate(b.startDate, b.startTime);
-          const bEnd = parseBookingDate(b.endDate, b.endTime);
-          if (!bStart || !bEnd) return false;
-          return (bStart < end && bStart >= start) ||
-                 (bEnd > start && bEnd <= end) ||
-                 (bStart <= start && bEnd >= end);
-        })
-        .map(b => b.resource.toString());
+      resources = resources.map(res => {
+        const resourceObj = res.toObject();
+        const totalUnits = Number(res.totalQuantity) || 1;
+        const maintenanceUnits = res.maintenanceUnits || [];
+        
+        // Find which units are booked for this resource in this time slot
+        const bookedUnits = new Set();
+        activeBookings.forEach(b => {
+          if (b.resource && b.resource.toString() === res._id.toString()) {
+            const unitNum = Number(b.unitNumber || 1);
+            // Only count as "booked" if it's NOT currently in maintenance
+            if (!maintenanceUnits.some(mu => Number(mu) === unitNum)) {
+              const bStart = parseBookingDate(b.startDate, b.startTime);
+              const bEnd = parseBookingDate(b.endDate, b.endTime);
+              if (bStart && bEnd && bStart < end && bEnd > start) {
+                bookedUnits.add(unitNum);
+              }
+            }
+          }
+        });
 
-      resources = resources.map(r => {
-        const rObj = r.toObject();
-        rObj.isBusy = busyResourceIds.includes(r._id.toString());
-        return rObj;
+        // A resource is busy only if all available units are booked
+        const availableUnitsCount = totalUnits - maintenanceUnits.length;
+        if (bookedUnits.size >= availableUnitsCount) {
+          resourceObj.isBusy = true;
+        }
+        
+        // Add extra info for the UI
+        resourceObj.availableUnitsCount = Math.max(0, availableUnitsCount - bookedUnits.size);
+        resourceObj.totalAvailableUnits = availableUnitsCount;
+        
+        return resourceObj;
       });
     }
 
     res.json(resources);
   } catch (err) {
-    console.error('Error fetching resources:', err);
     res.status(500).json({ message: err.message });
   }
 });
 
 apiRouter.post('/resources', authenticate, isAdmin, async (req, res) => {
   try {
+    const { totalQuantity, maintenanceUnits } = req.body;
+    
+    if (maintenanceUnits && Array.isArray(maintenanceUnits)) {
+      if (maintenanceUnits.length > (totalQuantity || 1)) {
+        return res.status(400).json({ message: `Maintenance units (${maintenanceUnits.length}) cannot exceed total quantity (${totalQuantity || 1})` });
+      }
+      const invalidUnits = maintenanceUnits.filter(u => u < 1 || u > (totalQuantity || 1));
+      if (invalidUnits.length > 0) {
+        return res.status(400).json({ message: `Invalid unit IDs: ${invalidUnits.join(', ')}. Must be between 1 and ${totalQuantity || 1}` });
+      }
+    }
+
     const resource = new Resource(req.body);
     await resource.save();
     res.status(201).json(resource);
@@ -192,6 +256,18 @@ apiRouter.post('/resources', authenticate, isAdmin, async (req, res) => {
 
 apiRouter.put('/resources/:id', authenticate, isAdmin, async (req, res) => {
   try {
+    const { totalQuantity, maintenanceUnits } = req.body;
+
+    if (maintenanceUnits && Array.isArray(maintenanceUnits)) {
+      if (maintenanceUnits.length > (totalQuantity || 1)) {
+        return res.status(400).json({ message: `Maintenance units (${maintenanceUnits.length}) cannot exceed total quantity (${totalQuantity || 1})` });
+      }
+      const invalidUnits = maintenanceUnits.filter(u => u < 1 || u > (totalQuantity || 1));
+      if (invalidUnits.length > 0) {
+        return res.status(400).json({ message: `Invalid unit IDs: ${invalidUnits.join(', ')}. Must be between 1 and ${totalQuantity || 1}` });
+      }
+    }
+
     const resource = await Resource.findByIdAndUpdate(req.params.id, req.body, { new: true });
     res.json(resource);
   } catch (err) {
@@ -208,11 +284,13 @@ apiRouter.delete('/resources/:id', authenticate, isAdmin, async (req, res) => {
   }
 });
 
-// --- Bookings ---
+// Bookings
 apiRouter.get('/bookings', authenticate, async (req, res) => {
   try {
     let query = {};
-    if (req.user?.role !== 'admin') query = { user: req.user.id };
+    if (req.user?.role !== 'admin') {
+      query = { user: req.user?.id };
+    }
     const bookings = await Booking.find(query).populate('resource').populate('user', 'name email');
     res.json(bookings);
   } catch (err) {
@@ -244,70 +322,204 @@ apiRouter.get('/bookings/history', authenticate, isAdmin, async (req, res) => {
 
 apiRouter.post('/bookings', authenticate, async (req, res) => {
   try {
-    const { resource: resourceId, startDate, startTime, endDate, endTime, purpose, unitNumber, priority, patientId, department } = req.body;
+    const { resource: resourceId, startDate, startTime, endDate, endTime, purpose, priority, patientId, department } = req.body;
 
     const start = parseBookingDate(startDate, startTime);
     const end = parseBookingDate(endDate, endTime);
+    const now = new Date();
+
     if (!start || !end) return res.status(400).json({ message: 'Invalid start or end date/time' });
 
-    const unit = unitNumber || 1;
+    if (start < now) {
+      return res.status(400).json({ message: 'Cannot book a slot in the past. Please select a current or future date and time.' });
+    }
 
-    const allBookings = await Booking.find({ resource: resourceId, unitNumber: unit, status: 'approved' });
-
-    const overlap = allBookings.find(b => {
-      const bStart = parseBookingDate(b.startDate, b.startTime);
-      const bEnd = parseBookingDate(b.endDate, b.endTime);
-      if (!bStart || !bEnd) return false;
-      return (bStart < end && bStart >= start) ||
-             (bEnd > start && bEnd <= end) ||
-             (bStart <= start && bEnd >= end);
-    });
-
-    if (overlap) {
-      const overlapEnd = parseBookingDate(overlap.endDate, overlap.endTime);
-      if (!overlapEnd) return res.status(400).json({ message: 'Invalid overlap end date/time' });
-
-      const duration = end - start;
-      const suggestedStart = new Date(overlapEnd.getTime() + 60000);
-      const suggestedEnd = new Date(suggestedStart.getTime() + duration);
-
-      const suggestedSlot = {
-        startDate: suggestedStart.toISOString().split('T')[0],
-        startTime: suggestedStart.toTimeString().substring(0,5),
-        endDate: suggestedEnd.toISOString().split('T')[0],
-        endTime: suggestedEnd.toTimeString().substring(0,5)
-      };
-
-      return res.status(409).json({
-        message: 'Resource already booked for this time slot.',
-        suggestedSlot
-      });
+    if (end <= start) {
+      if (endDate < startDate) {
+        return res.status(400).json({ message: 'Booking failed: End date cannot be earlier than the start date.' });
+      } else {
+        return res.status(400).json({ message: 'Booking failed: End time must be after the start time for the selected period.' });
+      }
     }
 
     const resource = await Resource.findById(resourceId);
     if (!resource) return res.status(404).json({ message: 'Resource not found' });
 
-    const status = resource.isCritical ? 'pending' : 'approved';
+    const totalUnits = Number(resource.totalQuantity) || 1;
+    let availableUnit = null;
+    let bestUnitForSuggestions = 1;
+    let earliestEndForConflict = Infinity;
+    let unitConflicts = {};
 
-    const booking = new Booking({
+    // Fetch all active bookings for this resource once to avoid multiple queries in the loop
+    const allResourceBookings = await Booking.find({
       resource: resourceId,
-      user: req.user.id,
-      startDate,
-      startTime,
-      endDate,
-      endTime,
-      purpose,
-      patientId,
-      priority,
-      department,
-      unitNumber: unit,
-      status
+      status: { $in: ['approved', 'pending'] }
     });
 
-    await booking.save();
-    res.status(201).json(booking);
+    const maintenanceUnits = resource.maintenanceUnits || [];
+
+    // Check each unit for availability
+    for (let u = 1; u <= totalUnits; u++) {
+      // Skip units in maintenance (be defensive with types)
+      const isInMaintenance = (resource.maintenanceUnits || []).some(mu => Number(mu) === u);
+      if (isInMaintenance) continue;
+
+      // Filter bookings for this specific unit
+      const unitBookings = allResourceBookings.filter(b => {
+        const bUnit = Number(b.unitNumber || 1);
+        return bUnit === u;
+      });
+      
+      unitConflicts[u] = unitBookings;
+
+      const overlap = unitBookings.find(b => {
+        const bStart = parseBookingDate(b.startDate, b.startTime);
+        const bEnd = parseBookingDate(b.endDate, b.endTime);
+        if (!bStart || !bEnd) return false;
+        return (bStart < end && bEnd > start);
+      });
+
+      if (!overlap) {
+        availableUnit = u;
+        break; // Found an available unit!
+      } else {
+        // Track which unit becomes available soonest for suggestions
+        const overlappingBookings = unitBookings.filter(b => {
+          const bStart = parseBookingDate(b.startDate, b.startTime);
+          const bEnd = parseBookingDate(b.endDate, b.endTime);
+          return (bStart < end && bEnd > start);
+        });
+
+        const overlappingEndTimes = overlappingBookings
+          .map(b => parseBookingDate(b.endDate, b.endTime))
+          .filter(d => d !== null);
+        
+        if (overlappingEndTimes.length > 0) {
+          const latestEndForThisUnit = new Date(Math.max(...overlappingEndTimes));
+          
+          if (latestEndForThisUnit < earliestEndForConflict) {
+            earliestEndForConflict = latestEndForThisUnit;
+            bestUnitForSuggestions = u;
+          }
+        }
+      }
+    }
+
+    if (availableUnit) {
+      // If it's a critical resource, it must be pending for admin approval
+      // If not critical, it's automatically approved
+      let status = resource.isCritical ? 'pending' : 'approved';
+
+      const booking = new Booking({
+        resource: resourceId,
+        user: req.user?.id,
+        startDate,
+        startTime,
+        endDate,
+        endTime,
+        purpose,
+        patientId,
+        priority,
+        department,
+        unitNumber: availableUnit,
+        status
+      });
+
+      await booking.save();
+      return res.status(201).json(booking);
+    }
+
+    // No unit available - Generate suggestions for the "best" unit (one available soonest)
+    const duration = end.getTime() - start.getTime();
+    const allBookingsForBestUnit = unitConflicts[bestUnitForSuggestions] || [];
+
+    // Find the specific booking that conflicts with the user's request for the "best" unit
+    const specificConflict = allBookingsForBestUnit.find(b => {
+      const bStart = parseBookingDate(b.startDate, b.startTime);
+      const bEnd = parseBookingDate(b.endDate, b.endTime);
+      if (!bStart || !bEnd) return false;
+      return (bStart < end && bEnd > start);
+    });
+
+    const formatLocal = (date) => {
+      const d = new Date(date.getTime() - (date.getTimezoneOffset() * 60000));
+      const iso = d.toISOString();
+      return {
+        date: iso.split('T')[0],
+        time: iso.split('T')[1].substring(0, 5)
+      };
+    };
+
+    const findSlots = (startTime, duration, direction, count, unitBookings) => {
+      const slots = [];
+      let currentStart = new Date(startTime);
+      let iterations = 0;
+
+      while (slots.length < count && iterations < 50) {
+        iterations++;
+        let currentEnd;
+        if (direction === 'next') {
+          currentEnd = new Date(currentStart.getTime() + duration);
+        } else {
+          currentEnd = new Date(currentStart.getTime());
+          currentStart = new Date(currentEnd.getTime() - duration);
+        }
+
+        if (direction === 'prev' && currentStart < now) break;
+
+        const conflict = unitBookings.find(b => {
+          const bStart = parseBookingDate(b.startDate, b.startTime);
+          const bEnd = parseBookingDate(b.endDate, b.endTime);
+          if (!bStart || !bEnd) return false;
+          return (bStart < currentEnd && bEnd > currentStart);
+        });
+
+        if (!conflict) {
+          const s = formatLocal(currentStart);
+          const e = formatLocal(currentEnd);
+          slots.push({ startDate: s.date, startTime: s.time, endDate: e.date, endTime: e.time });
+          
+          if (direction === 'next') {
+            currentStart = new Date(currentEnd.getTime());
+          } else {
+            currentStart = new Date(currentStart.getTime());
+          }
+        } else {
+          if (direction === 'next') {
+            const cEnd = parseBookingDate(conflict.endDate, conflict.endTime);
+            currentStart = new Date(cEnd.getTime());
+          } else {
+            const cStart = parseBookingDate(conflict.startDate, conflict.startTime);
+            currentStart = new Date(cStart.getTime());
+          }
+        }
+      }
+      return slots;
+    };
+
+    const suggestions = {
+      next: findSlots(start, duration, 'next', 2, allBookingsForBestUnit),
+      prev: priority === 'Emergency' ? [] : findSlots(start, duration, 'prev', 2, allBookingsForBestUnit)
+    };
+
+    const durationHours = (duration / (1000 * 60 * 60)).toFixed(1);
+    const durationMsg = durationHours >= 24 
+      ? `${(durationHours / 24).toFixed(1)} days` 
+      : `${durationHours} hours`;
+
+    let conflictDetail = '';
+    if (specificConflict) {
+      conflictDetail = ` (Conflicting with booking from ${specificConflict.startDate} ${specificConflict.startTime} to ${specificConflict.endDate} ${specificConflict.endTime})`;
+    }
+
+    return res.status(409).json({
+      message: `Schedule Conflict Detected. This resource is already fully booked for the requested period of ${durationMsg}${conflictDetail}.`,
+      suggestions,
+      resourceName: resource.name
+    });
+
   } catch (err) {
-    console.error('Error creating booking:', err);
     res.status(400).json({ message: err.message });
   }
 });
@@ -315,31 +527,39 @@ apiRouter.post('/bookings', authenticate, async (req, res) => {
 apiRouter.patch('/bookings/:id/status', authenticate, isAdmin, async (req, res) => {
   try {
     const { status } = req.body;
-    const booking = await Booking.findByIdAndUpdate(req.params.id, { status, approvedBy: req.user.id }, { new: true });
+    const booking = await Booking.findByIdAndUpdate(req.params.id, { 
+      status,
+      approvedBy: req.user?.id
+    }, { new: true });
     res.json(booking);
   } catch (err) {
     res.status(400).json({ message: err.message });
   }
 });
 
-// --- Stats ---
+// Stats
 apiRouter.get('/stats/utilization', authenticate, isAdmin, async (req, res) => {
   try {
     const allBookings = await Booking.find({ status: 'approved' });
+    
+    // Manual aggregation since dates are strings
     const statsMap = {};
-
-    allBookings.forEach(b => {
+    
+    for (const b of allBookings) {
       const start = parseBookingDate(b.startDate, b.startTime);
       const end = parseBookingDate(b.endDate, b.endTime);
-      if (!start || !end) return;
-      const hours = (end - start) / 3600000; // milliseconds to hours
-
+      if (!start || !end) continue;
+      const hours = (end - start) / 3600000;
+      
+      if (!b.resource) continue;
       const resId = b.resource.toString();
-      if (!statsMap[resId]) statsMap[resId] = { totalHours: 0, count: 0 };
+      if (!statsMap[resId]) {
+        statsMap[resId] = { totalHours: 0, count: 0 };
+      }
       statsMap[resId].totalHours += hours;
       statsMap[resId].count += 1;
-    });
-
+    }
+    
     const stats = [];
     for (const resId in statsMap) {
       const resource = await Resource.findById(resId);
@@ -352,10 +572,41 @@ apiRouter.get('/stats/utilization', authenticate, isAdmin, async (req, res) => {
         });
       }
     }
-
+    
     res.json(stats);
   } catch (err) {
-    console.error(err);
+    res.status(500).json({ message: err.message });
+  }
+});
+
+apiRouter.get('/stats/type-distribution', authenticate, isAdmin, async (req, res) => {
+  try {
+    const stats = await Resource.aggregate([
+      {
+        $group: {
+          _id: '$type',
+          count: { $sum: 1 }
+        }
+      }
+    ]);
+    res.json(stats);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+apiRouter.get('/stats/booking-status', authenticate, isAdmin, async (req, res) => {
+  try {
+    const stats = await Booking.aggregate([
+      {
+        $group: {
+          _id: '$status',
+          count: { $sum: 1 }
+        }
+      }
+    ]);
+    res.json(stats);
+  } catch (err) {
     res.status(500).json({ message: err.message });
   }
 });
@@ -364,72 +615,36 @@ apiRouter.get('/stats/peak-usage', authenticate, isAdmin, async (req, res) => {
   try {
     const allBookings = await Booking.find({ status: 'approved' });
     const hourCounts = {};
-
-    allBookings.forEach(b => {
+    
+    for (const b of allBookings) {
       const start = parseBookingDate(b.startDate, b.startTime);
-      if (!start) return;
+      if (!start) continue;
       const hour = start.getHours();
       hourCounts[hour] = (hourCounts[hour] || 0) + 1;
-    });
-
+    }
+    
     const stats = Object.keys(hourCounts).map(hour => ({
       _id: parseInt(hour),
       count: hourCounts[hour]
     })).sort((a, b) => a._id - b._id);
-
+    
     res.json(stats);
   } catch (err) {
-    console.error(err);
     res.status(500).json({ message: err.message });
   }
 });
 
-apiRouter.get('/stats/type-distribution', authenticate, isAdmin, async (req, res) => {
-  try {
-    const allResources = await Resource.find();
-    const typeMap = {};
-
-    allResources.forEach(r => {
-      typeMap[r.type] = (typeMap[r.type] || 0) + 1;
-    });
-
-    const stats = Object.keys(typeMap).map(type => ({
-      _id: type,
-      count: typeMap[type]
-    }));
-
-    res.json(stats);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: err.message });
-  }
-});
-
-apiRouter.get('/stats/booking-status', authenticate, isAdmin, async (req, res) => {
-  try {
-    const allBookings = await Booking.find();
-    const statusMap = {};
-
-    allBookings.forEach(b => {
-      statusMap[b.status] = (statusMap[b.status] || 0) + 1;
-    });
-
-    const stats = Object.keys(statusMap).map(status => ({
-      _id: status,
-      count: statusMap[status]
-    }));
-
-    res.json(stats);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: err.message });
-  }
-});
+// JSON 404 for API - use .all to be more explicit
+// (moved inside startServer)
 
 // --- Vite Integration ---
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
@@ -442,11 +657,15 @@ async function startServer() {
   mongoose.connect(MONGODB_URI)
     .then(() => {
       console.log('Connected to MongoDB');
-      app.listen(PORT, '0.0.0.0', () => console.log(`Server running on http://localhost:${PORT}`));
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`Server running on http://localhost:${PORT}`);
+      });
     })
     .catch(err => {
       console.error('MongoDB connection error:', err);
-      app.listen(PORT, '0.0.0.0', () => console.log(`Server running on http://localhost:${PORT} (MongoDB failed)`));
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`Server running on http://localhost:${PORT} (MongoDB failed)`);
+      });
     });
 }
 
