@@ -500,8 +500,8 @@ const Register = () => {
     <>
       <style>{styles}</style>
       <div className="ms-page">
-        <Container fluid className="p-0 d-flex flex-grow-1">
-          <Row className="g-0 flex-grow-1 w-100">
+        <Container fluid className="p-0 d-flex grow">
+          <Row className="g-0 grow w-100">
 
             {/* ── LEFT PANEL ── */}
             <Col md={6} lg={5} className="ms-left d-none d-md-flex flex-column">

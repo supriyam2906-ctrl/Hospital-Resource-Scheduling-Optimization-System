@@ -475,7 +475,7 @@ const StaffDashboard = () => {
                           </Badge>
                         </div>
                         <h6 className="fw-bold mb-1">{res.name}</h6>
-                        <p className="text-muted small mb-3 flex-grow-1">{res.description}</p>
+                        <p className="text-muted small mb-3 grow">{res.description}</p>
                         
                         <div className="mt-auto pt-3 border-top d-flex justify-content-between align-items-center">
                           <div>
