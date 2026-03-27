@@ -769,7 +769,7 @@ const StaffDashboard = () => {
                             </div>
                             {optimization.suggestions.prev && optimization.suggestions.prev.length > 0 ? (
                               <div className="d-flex flex-column gap-2">
-                                {optimization.suggestions.prev.map((slot, idx) => (
+                                {optimization.suggestions.prev.slice(0,1).map((slot, idx) => (
                                   <div key={`prev-${idx}`} className="bg-white p-2 rounded border shadow-sm">
                                     <div className="x-small text-muted mb-1">Option {idx + 1} ({slot.startDate}) {slot.unitNumber && `- Unit ${slot.unitNumber}`}</div>
                                     <div className="small fw-bold mb-2">{slot.startTime} - {slot.endTime}</div>
@@ -805,7 +805,7 @@ const StaffDashboard = () => {
                             </div>
                             {optimization.suggestions.next && optimization.suggestions.next.length > 0 ? (
                               <div className="d-flex flex-column gap-2">
-                                {optimization.suggestions.next.map((slot, idx) => (
+                                {optimization.suggestions.next.slice(0,1).map((slot, idx) => (
                                   <div key={`next-${idx}`} className="bg-white p-2 rounded border shadow-sm">
                                     <div className="x-small text-muted mb-1">Option {idx + 1} ({slot.startDate}) {slot.unitNumber && `- Unit ${slot.unitNumber}`}</div>
                                     <div className="small fw-bold mb-2">{slot.startTime} - {slot.endTime}</div>

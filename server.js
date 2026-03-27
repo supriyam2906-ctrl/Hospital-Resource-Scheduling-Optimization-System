@@ -1,3 +1,5 @@
+import dns from 'node:dns';
+dns.setServers(['1.1.1.1', '8.8.8.8']);
 import express from 'express';
 import mongoose from 'mongoose';
 import cors from 'cors';
@@ -347,8 +349,7 @@ apiRouter.post('/bookings', authenticate, async (req, res) => {
 
     const totalUnits = Number(resource.totalQuantity) || 1;
     let availableUnit = null;
-    let bestUnitForSuggestions = 1;
-    let earliestEndForConflict = Infinity;
+    
     let unitConflicts = {};
 
     // Fetch all active bookings for this resource once to avoid multiple queries in the loop
@@ -398,10 +399,7 @@ apiRouter.post('/bookings', authenticate, async (req, res) => {
         if (overlappingEndTimes.length > 0) {
           const latestEndForThisUnit = new Date(Math.max(...overlappingEndTimes));
           
-          if (latestEndForThisUnit < earliestEndForConflict) {
-            earliestEndForConflict = latestEndForThisUnit;
-            bestUnitForSuggestions = u;
-          }
+          
         }
       }
     }
@@ -432,15 +430,10 @@ apiRouter.post('/bookings', authenticate, async (req, res) => {
 
     // No unit available - Generate suggestions for the "best" unit (one available soonest)
     const duration = end.getTime() - start.getTime();
-    const allBookingsForBestUnit = unitConflicts[bestUnitForSuggestions] || [];
+    
 
     // Find the specific booking that conflicts with the user's request for the "best" unit
-    const specificConflict = allBookingsForBestUnit.find(b => {
-      const bStart = parseBookingDate(b.startDate, b.startTime);
-      const bEnd = parseBookingDate(b.endDate, b.endTime);
-      if (!bStart || !bEnd) return false;
-      return (bStart < end && bEnd > start);
-    });
+    
 
     const formatLocal = (date) => {
       const d = new Date(date.getTime() - (date.getTimezoneOffset() * 60000));
@@ -451,57 +444,108 @@ apiRouter.post('/bookings', authenticate, async (req, res) => {
       };
     };
 
-    const findSlots = (startTime, duration, direction, count, unitBookings) => {
-      const slots = [];
-      let currentStart = new Date(startTime);
-      let iterations = 0;
+    // =========================
+// FIXED SLOT FINDER
+// =========================
+const findSlots = (startTime, duration, direction, count, unitBookings) => {
+  const slots = [];
+  let pointer = new Date(startTime);
+  let iterations = 0;
 
-      while (slots.length < count && iterations < 50) {
-        iterations++;
-        let currentEnd;
-        if (direction === 'next') {
-          currentEnd = new Date(currentStart.getTime() + duration);
-        } else {
-          currentEnd = new Date(currentStart.getTime());
-          currentStart = new Date(currentEnd.getTime() - duration);
-        }
+  while (slots.length < count && iterations < 50) {
+    iterations++;
 
-        if (direction === 'prev' && currentStart < now) break;
+    let candidateStart, candidateEnd;
 
-        const conflict = unitBookings.find(b => {
-          const bStart = parseBookingDate(b.startDate, b.startTime);
-          const bEnd = parseBookingDate(b.endDate, b.endTime);
-          if (!bStart || !bEnd) return false;
-          return (bStart < currentEnd && bEnd > currentStart);
-        });
+    if (direction === 'next') {
+      candidateStart = new Date(pointer);
+      candidateEnd = new Date(candidateStart.getTime() + duration);
+    } else {
+      candidateEnd = new Date(pointer);
+      candidateStart = new Date(candidateEnd.getTime() - duration);
+    }
 
-        if (!conflict) {
-          const s = formatLocal(currentStart);
-          const e = formatLocal(currentEnd);
-          slots.push({ startDate: s.date, startTime: s.time, endDate: e.date, endTime: e.time });
-          
-          if (direction === 'next') {
-            currentStart = new Date(currentEnd.getTime());
-          } else {
-            currentStart = new Date(currentStart.getTime());
-          }
-        } else {
-          if (direction === 'next') {
-            const cEnd = parseBookingDate(conflict.endDate, conflict.endTime);
-            currentStart = new Date(cEnd.getTime());
-          } else {
-            const cStart = parseBookingDate(conflict.startDate, conflict.startTime);
-            currentStart = new Date(cStart.getTime());
-          }
-        }
+    if (direction === 'prev' && candidateStart < now) break;
+
+    const conflict = unitBookings.find(b => {
+      const bStart = parseBookingDate(b.startDate, b.startTime);
+      const bEnd = parseBookingDate(b.endDate, b.endTime);
+      if (!bStart || !bEnd) return false;
+      return (bStart < candidateEnd && bEnd > candidateStart);
+    });
+
+    if (!conflict) {
+      const s = formatLocal(candidateStart);
+      const e = formatLocal(candidateEnd);
+
+      slots.push({
+        startDate: s.date,
+        startTime: s.time,
+        endDate: e.date,
+        endTime: e.time
+      });
+
+      pointer = direction === 'next'
+        ? new Date(candidateEnd)
+        : new Date(candidateStart);
+
+    } else {
+      if (direction === 'next') {
+        const conflictEnd = parseBookingDate(conflict.endDate, conflict.endTime);
+        pointer = new Date(conflictEnd);
+      } else {
+        const conflictStart = parseBookingDate(conflict.startDate, conflict.startTime);
+        pointer = new Date(conflictStart);
       }
-      return slots;
-    };
+    }
+  }
 
-    const suggestions = {
-      next: findSlots(start, duration, 'next', 2, allBookingsForBestUnit),
-      prev: priority === 'Emergency' ? [] : findSlots(start, duration, 'prev', 2, allBookingsForBestUnit)
-    };
+  return slots;
+};
+
+// =========================
+// BEST SLOT ACROSS ALL UNITS
+// =========================
+const findBestSlotsAllUnits = (direction, count) => {
+  let results = [];
+
+  for (let u = 1; u <= totalUnits; u++) {
+
+    if ((resource.maintenanceUnits || []).some(mu => Number(mu) === u)) continue;
+
+    const unitBookings = unitConflicts[u] || [];
+
+    const slots = findSlots(start, duration, direction, count, unitBookings)
+      .map(s => ({
+        ...s,
+        unitNumber: u
+      }));
+
+    results.push(...slots);
+  }
+
+  if (direction === 'next') {
+    results.sort((a, b) =>
+      new Date(`${a.startDate}T${a.startTime}`) -
+      new Date(`${b.startDate}T${b.startTime}`)
+    );
+  } else {
+    results.sort((a, b) =>
+      new Date(`${b.endDate}T${b.endTime}`) -
+      new Date(`${a.endDate}T${a.endTime}`)
+    );
+  }
+
+  return results.slice(0, count);
+};
+
+// =========================
+// FINAL SUGGESTIONS (ONLY 1 BEST)
+// =========================
+const suggestions = {
+  next: findBestSlotsAllUnits('next', 1),
+  prev: priority === 'Emergency' ? [] : findBestSlotsAllUnits('prev', 1)
+};
 
     const durationHours = (duration / (1000 * 60 * 60)).toFixed(1);
     const durationMsg = durationHours >= 24 
@@ -509,9 +553,7 @@ apiRouter.post('/bookings', authenticate, async (req, res) => {
       : `${durationHours} hours`;
 
     let conflictDetail = '';
-    if (specificConflict) {
-      conflictDetail = ` (Conflicting with booking from ${specificConflict.startDate} ${specificConflict.startTime} to ${specificConflict.endDate} ${specificConflict.endTime})`;
-    }
+      
 
     return res.status(409).json({
       message: `Schedule Conflict Detected. This resource is already fully booked for the requested period of ${durationMsg}${conflictDetail}.`,
